@@ -363,6 +363,27 @@ describe("native chat protocol",()=>{
       expect(sockets).toHaveLength(2);expect(errors).toEqual([]);
     } finally {await chat.close();await api.close();}
   });
+  it("repairs a push with empty content through the single-message API", async () => {
+    let socket; const received = [], errors = [];
+    const { api, fetch } = directApiFixture((url, options) => {
+      if (url.pathname.includes("get_message_by_server_id"))
+        return { buffer: imResponse(211, [m(1, [m(2, imMessage("7654321098765432199", { text: "补回的消息" }))])]) };
+      return handler(url, options);
+    });
+    const chat = new DirectChatClient(api, { socketFactory: () => { socket = new EventEmitter(); socket.terminate = () => socket.emit("close");
+      queueMicrotask(() => socket.emit("open")); return socket; } });
+    const emptyContentPush = encodeProto([s(6, ""), s(7, "pb"), m(8, [n(1, 500), n(3, 0), m(6, [m(500, [s(2, cid), n(3, 1),
+      m(5, [s(1, cid), n(3, "123456789012345"), n(6, 27), n(7, "456"), n(10, 1_791_700_000_000_000n)])])])])]);
+    try {
+      await chat.connect({ onPayload: payload => received.push(...(payload.messages || []).map(message => message.id)),
+        onConnection: () => {}, onError: error => errors.push(error) });
+      await vi.waitFor(() => expect(chat.conversations.has(cid)).toBe(true));
+      socket.emit("message", emptyContentPush, true);
+      await vi.waitFor(() => expect(received).toContain("7654321098765432199"));
+      expect(fetch.mock.calls.some(([url]) => String(url).includes("get_message_by_server_id"))).toBe(true);
+      expect(errors).toEqual([]);
+    } finally { await chat.close(); await api.close(); }
+  });
   it("reports login_required instead of missing params when identity token fails on an expired session", async () => {
     const { api, fetch } = directApiFixture((url, options) => {
       if (url.pathname.includes("get_identity_security_token")) {

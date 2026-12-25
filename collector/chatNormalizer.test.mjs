@@ -7,6 +7,7 @@ import {
   matchImapiEndpoint,
   normalizeChatPayload,
   normalizeChatPresence,
+  normalizeChatSocketPayload,
   normalizeImapiResponse,
 } from "./chatNormalizer.mjs";
 
@@ -750,5 +751,77 @@ describe("Douyin's own notices", () => {
     const accumulator = new ChatConversationAccumulator([], "607350412292247");
     accumulator.addMessages(messages);
     expect(accumulator.snapshot()[0]).toMatchObject({ messageCount: 1, ownMessageCount: 0 });
+  });
+});
+
+describe("normalizeChatSocketPayload push recovery", () => {
+  const cid = "0:1:123:456";
+  const bigId = 123456789012345;
+  function messageBody({ content, typeCode = 27, serverId = bigId } = {}) {
+    const fields = [encodeStringField(1, cid), encodeField(3, 0, serverId), encodeField(6, 0, typeCode),
+      encodeStringField(7, "456"), encodeField(10, 0, 1_791_700_000_000_000)];
+    if (content !== undefined) fields.push(encodeStringField(8, content));
+    return encodeMessage(fields);
+  }
+  function frame(notifyField, notifyBytes) {
+    const body = encodeField(notifyField, 2, notifyBytes);
+    const response = encodeMessage([encodeField(1, 0, 500), encodeField(3, 0, 0), encodeField(6, 2, body)]);
+    return encodeMessage([encodeStringField(7, "pb"), encodeField(8, 2, response)]);
+  }
+  const newMessageNotify = (messageBytes, { needPull = false } = {}) => encodeMessage([
+    encodeStringField(2, cid),
+    encodeField(3, 0, 1),
+    encodeField(5, 2, messageBytes),
+    ...(needPull ? [encodeField(21, 0, 1)] : []),
+  ]);
+  const imageContent = JSON.stringify({ aweType: 2702, resource_url: { large_url_list: ["https://p26-sign.douyinpic.com/x.image?1"] } });
+
+  it("keeps image push content and records a ws diag summary", () => {
+    const payload = normalizeChatSocketPayload(frame(500, newMessageNotify(messageBody({ content: imageContent }))));
+    expect(payload.messages[0]).toMatchObject({ type: "image" });
+    expect(payload.wsDiag).toMatchObject({ tag: "500", got: 1 });
+    expect(payload.pullRequests).toBeUndefined();
+  });
+
+  it("asks for a by-id repair when a 500 message body has no content", () => {
+    const payload = normalizeChatSocketPayload(frame(500, newMessageNotify(messageBody())));
+    expect(payload.messages).toEqual([]);
+    expect(payload.pullRequests).toEqual([{ conversationId: cid, messageId: String(bigId) }]);
+  });
+
+  it("asks for a by-id repair when need_pull is set even with partial content", () => {
+    const payload = normalizeChatSocketPayload(frame(500, newMessageNotify(
+      messageBody({ content: JSON.stringify({ aweType: 700 }) }), { needPull: true })));
+    expect(payload.pullRequests).toEqual([{ conversationId: cid, messageId: String(bigId) }]);
+  });
+
+  it("decodes 511 stranger message notifications like 500", () => {
+    const payload = normalizeChatSocketPayload(frame(511, newMessageNotify(
+      messageBody({ content: JSON.stringify({ text: "你好" }), typeCode: 7 }))));
+    expect(payload.messages[0]).toMatchObject({ type: "text", text: "你好" });
+    expect(payload.wsDiag.tag).toBe("511");
+  });
+
+  it("decodes 503 stranger notify bodies with the message at field 2", () => {
+    const notify = encodeMessage([encodeField(2, 2, messageBody({ content: JSON.stringify({ text: "陌生人" }), typeCode: 7 }))]);
+    const payload = normalizeChatSocketPayload(frame(503, notify));
+    expect(payload.messages[0]).toMatchObject({ type: "text", text: "陌生人" });
+    expect(payload.wsDiag.tag).toBe("503");
+  });
+
+  it("decodes 550 mass chat notifications with the message at field 4", () => {
+    const notify = encodeMessage([encodeStringField(1, cid), encodeField(2, 0, 1),
+      encodeField(4, 2, messageBody({ content: JSON.stringify({ text: "群发" }), typeCode: 7 }))]);
+    const payload = normalizeChatSocketPayload(frame(550, notify));
+    expect(payload.messages[0]).toMatchObject({ type: "text", text: "群发" });
+    expect(payload.wsDiag.tag).toBe("550");
+  });
+
+  it("turns a 504 p2p push with content into a latest-page pull hint instead of a duplicate message", () => {
+    const notify = encodeMessage([encodeStringField(4, cid), encodeField(6, 0, 1), encodeField(7, 0, 7),
+      encodeStringField(8, JSON.stringify({ text: "p2p" })), encodeField(10, 0, 1_791_700_000_000)]);
+    const payload = normalizeChatSocketPayload(frame(504, notify));
+    expect(payload.messages).toEqual([]);
+    expect(payload.pullRequests).toEqual([{ conversationId: cid, kind: "latest" }]);
   });
 });

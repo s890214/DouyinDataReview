@@ -1393,26 +1393,138 @@ function decompressChatLz4(input) {
   return output.subarray(0, target);
 }
 
+function attachSocketOutcome(result, { tag, conversationId, messageId, needPull }) {
+  const messages = result?.messages ?? [];
+  const suspicious = Boolean(needPull) || messages.length === 0 || messages.some((message) => message.type === "unknown");
+  result.wsDiag = {
+    tag,
+    conversationId: conversationId || null,
+    messageId: messageId || null,
+    needPull: Boolean(needPull),
+    got: messages.length,
+    types: messages.map((message) => message.type),
+  };
+  // 推送帧里带消息 id 却被清空/解析成 unknown 时，交给接收端按 id 单条补拉
+  if (suspicious && conversationId && messageId) result.pullRequests = [{ conversationId, messageId }];
+  return result;
+}
+
+function normalizeSocketMessageBody(messageBytes, { tag, conversationId = null, conversationType = null, needPull = false }) {
+  const parsed = parseProtoMessage(messageBytes, {
+    id: conversationId,
+    kind: normalizeConversationKind(conversationType),
+  });
+  const normalized = normalizeChatPayload({ msgs: [parsed] });
+  const resolvedConversationId = normalized.messages?.[0]?.conversationId || parsed?.conv_id || conversationId || null;
+  return attachSocketOutcome(normalized, {
+    tag, conversationId: resolvedConversationId, messageId: parsed?.server_id || null, needPull,
+  });
+}
+
+/** body 500 has_new_message_notify / 511 has_stranger_message_notify 同构（NewMessageNotify） */
+function normalizeNewMessageNotify(notificationBytes, tag) {
+  const fields = readProtoFields(notificationBytes);
+  const message = firstField(fields, 5, 2)?.value;
+  if (!(message instanceof Uint8Array)) return null;
+  return normalizeSocketMessageBody(message, {
+    tag,
+    conversationId: decodeText(firstField(fields, 2, 2)?.value) || null,
+    conversationType: firstField(fields, 3, 0)?.value ?? null,
+    needPull: boolField(fields, 21) === true,
+  });
+}
+
+function socketLatestPullHint(conversationId, tag) {
+  return {
+    messages: [],
+    conversations: [],
+    hasMore: false,
+    nextTimestamp: null,
+    wsDiag: { tag, conversationId: conversationId || null, got: 0, pullLatest: true },
+    ...(conversationId ? { pullRequests: [{ conversationId, kind: "latest" }] } : {}),
+  };
+}
+
 /** Decode incoming Frontier frames only; heartbeats and non-message commands are ignored. */
 export function normalizeChatSocketPayload(payload) {
   if (typeof payload === "string") {
     if (!payload.trim() || payload.trim() === "hi" || payload.trim() === "pong") return null;
     if (payload.length > MAX_CHAT_FRAME_BYTES) throw new CollectorAdapterError("response_too_large", "即时消息响应过大。");
     const value = JSON.parse(payload);
-    const notification = value?.body?.has_new_message_notify;
-    if (!notification?.message) return null;
-    const message = notification.message;
-    return normalizeChatPayload({ msgs: [{
-      ...message,
-      server_id: message.server_id ?? message.server_message_id,
-      sender_uid: message.sender_uid ?? message.sender,
-      type_code: message.type_code ?? message.message_type,
-      created_at: message.created_at ?? message.create_time,
-      content_json: message.content_json ?? message.content,
-    }] }, {
-      conversationId: notification.conversation_id,
-      conversationType: notification.conversation_type,
-    });
+    const body = value?.body && typeof value.body === "object" ? value.body : value;
+    const notification = body?.has_new_message_notify ?? body?.hasNewMessageNotify
+      ?? body?.has_stranger_message_notify ?? body?.hasStrangerMessageNotify;
+    if (notification?.message) {
+      const message = notification.message;
+      const conversationId = firstString(notification.conversation_id, notification.conversationId,
+        message.conversation_id, message.conversationId, message.conv_id) || null;
+      const conversationType = notification.conversation_type ?? notification.conversationType
+        ?? message.conversation_type ?? message.conversationType ?? null;
+      const raw = {
+        ...message,
+        server_id: message.server_id ?? message.server_message_id ?? message.serverMessageId ?? message.serverId,
+        sender_uid: message.sender_uid ?? message.senderUid ?? message.sender,
+        type_code: message.type_code ?? message.typeCode ?? message.message_type ?? message.messageType,
+        created_at: message.created_at ?? message.createdAt ?? message.create_time ?? message.createTime,
+        content_json: message.content_json ?? message.contentJson ?? message.content,
+      };
+      const normalized = normalizeChatPayload({ msgs: [raw] }, { conversationId, conversationType });
+      return attachSocketOutcome(normalized, {
+        tag: "json/500",
+        conversationId: conversationId || normalized.messages?.[0]?.conversationId || null,
+        messageId: raw.server_id || null,
+        needPull: notification.need_pull === true || notification.needPull === true,
+      });
+    }
+    const p2p = body?.has_new_p2p_message_notify ?? body?.hasNewP2pMessageNotify ?? body?.hasNewP2PMessageNotify;
+    if (p2p && typeof p2p === "object") {
+      const conversationId = firstString(p2p.conversation_id, p2p.conversationId) || null;
+      const hasText = Boolean(p2p.content ?? p2p.content_json ?? p2p.contentJson);
+      return hasText ? socketLatestPullHint(conversationId, "json/504") : null;
+    }
+    const mass = body?.has_new_mass_chat_message_notify ?? body?.hasNewMassChatMessageNotify;
+    if (mass?.message) {
+      const message = mass.message;
+      const conversationId = firstString(mass.conversation_id, mass.conversationId,
+        message.conversation_id, message.conversationId) || null;
+      const conversationType = mass.conversation_type ?? mass.conversationType ?? message.conversation_type ?? null;
+      const raw = {
+        ...message,
+        server_id: message.server_id ?? message.server_message_id ?? message.serverMessageId ?? message.serverId,
+        sender_uid: message.sender_uid ?? message.senderUid ?? message.sender,
+        type_code: message.type_code ?? message.typeCode ?? message.message_type ?? message.messageType,
+        created_at: message.created_at ?? message.createdAt ?? message.create_time ?? message.createTime,
+        content_json: message.content_json ?? message.contentJson ?? message.content,
+      };
+      const normalized = normalizeChatPayload({ msgs: [raw] }, { conversationId, conversationType });
+      return attachSocketOutcome(normalized, {
+        tag: "json/550",
+        conversationId: conversationId || normalized.messages?.[0]?.conversationId || null,
+        messageId: raw.server_id || null,
+        needPull: false,
+      });
+    }
+    const stranger = body?.stranger_has_new_message_notify ?? body?.strangerHasNewMessageNotify;
+    if (stranger?.message) {
+      const message = stranger.message;
+      const conversationId = firstString(message.conversation_id, message.conversationId, message.conv_id) || null;
+      const raw = {
+        ...message,
+        server_id: message.server_id ?? message.server_message_id ?? message.serverMessageId ?? message.serverId,
+        sender_uid: message.sender_uid ?? message.senderUid ?? message.sender,
+        type_code: message.type_code ?? message.typeCode ?? message.message_type ?? message.messageType,
+        created_at: message.created_at ?? message.createdAt ?? message.create_time ?? message.createTime,
+        content_json: message.content_json ?? message.contentJson ?? message.content,
+      };
+      const normalized = normalizeChatPayload({ msgs: [raw] }, { conversationId });
+      return attachSocketOutcome(normalized, {
+        tag: "json/503",
+        conversationId: conversationId || normalized.messages?.[0]?.conversationId || null,
+        messageId: raw.server_id || null,
+        needPull: false,
+      });
+    }
+    return null;
   }
   let bytes = toUint8Array(payload);
   if (bytes.length > MAX_CHAT_FRAME_BYTES) throw new CollectorAdapterError("response_too_large", "即时消息响应过大。");
@@ -1440,14 +1552,36 @@ export function normalizeChatSocketPayload(payload) {
   if (!(body instanceof Uint8Array)) return null;
   const bodyFields = readProtoFields(body);
   const notification = firstField(bodyFields, 500, 2)?.value;
-  if (notification instanceof Uint8Array) {
-    const fields = readProtoFields(notification);
-    const message = firstField(fields, 5, 2)?.value;
-    if (!(message instanceof Uint8Array)) return null;
-    return normalizeChatPayload({ msgs: [parseProtoMessage(message, {
-      id: decodeText(firstField(fields, 2, 2)?.value),
-      kind: normalizeConversationKind(firstField(fields, 3, 0)?.value),
-    })] });
+  if (notification instanceof Uint8Array) return normalizeNewMessageNotify(notification, "500");
+  const strangerNotify = firstField(bodyFields, 511, 2)?.value;
+  if (strangerNotify instanceof Uint8Array) return normalizeNewMessageNotify(strangerNotify, "511");
+  const strangerBody = firstField(bodyFields, 503, 2)?.value;
+  if (strangerBody instanceof Uint8Array) {
+    const message = firstField(readProtoFields(strangerBody), 2, 2)?.value;
+    if (message instanceof Uint8Array) return normalizeSocketMessageBody(message, { tag: "503" });
+  }
+  const p2pNotify = firstField(bodyFields, 504, 2)?.value;
+  if (p2pNotify instanceof Uint8Array) {
+    const fields = readProtoFields(p2pNotify);
+    const content = decodeText(firstField(fields, 8, 2)?.value, 20_000);
+    // 504 是扁平 P2P 推送，没有 server_message_id，不能安全入库去重；有正文时触发该会话最新一页对账
+    if (content) {
+      const conversationId = decodeText(firstField(fields, 4, 2)?.value) || null;
+      return socketLatestPullHint(conversationId, "504");
+    }
+    return null;
+  }
+  const massNotify = firstField(bodyFields, 550, 2)?.value;
+  if (massNotify instanceof Uint8Array) {
+    const fields = readProtoFields(massNotify);
+    const message = firstField(fields, 4, 2)?.value;
+    if (message instanceof Uint8Array) {
+      return normalizeSocketMessageBody(message, {
+        tag: "550",
+        conversationId: decodeText(firstField(fields, 1, 2)?.value) || null,
+        conversationType: firstField(fields, 2, 0)?.value ?? null,
+      });
+    }
   }
   const pathname = SOCKET_RESPONSE_PATHS.get(command);
   return pathname ? normalizeChatPayload(bytes, { endpoint: { kind: "chat_messages", pathname } }) : null;

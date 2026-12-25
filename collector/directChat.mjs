@@ -1,4 +1,7 @@
 import { createHash, randomInt, randomUUID } from "node:crypto";
+import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import WebSocket from "ws";
 import { DIRECT_IM_PATHS, DirectHistoryError } from "./directHistory.mjs";
@@ -53,12 +56,24 @@ const CHAT_TERMINAL_SESSION_ERRORS = new Set([
   "direct_session_missing", "write_credentials_missing", "browser_reconnect_required",
 ]);
 
+const WS_DIAG_DIR = join(homedir(), ".local", "share", "douyin-chat");
+const WS_DIAG_FILE = join(WS_DIAG_DIR, "ws-diag.jsonl");
+function writeWsDiag(entry) {
+  try {
+    mkdirSync(WS_DIAG_DIR, { recursive: true });
+    try { if (statSync(WS_DIAG_FILE).size > 4_000_000) renameSync(WS_DIAG_FILE, `${WS_DIAG_FILE}.1`); } catch { /* 首次写入还没有文件 */ }
+    appendFileSync(WS_DIAG_FILE, `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`, { mode: 0o600 });
+  } catch { /* 诊断日志绝不能影响接收 */ }
+}
+
 export class DirectChatClient {
   constructor(api, { socketFactory = (url, options) => new WebSocket(url, ["binary", "base64", "pbbp2"], options) } = {}) {
     this.api = api; this.socketFactory = socketFactory; this.conversations = new Map(); this.messagePages = new Map();
     this.userProfiles = new Map(); this.profileRequests = new Map(); this.profileCheckedAt = new Map();
     this.groupSenders = new Map();
     this.imageResources = new Map();
+    this.repairSeen = new Set();
+    this.latestPullAt = new Map();
     this.profileSlots = 3;
     this.profileWaiters = [];
     this.identity = null; this.socket = null; this.controller = null;
@@ -121,6 +136,53 @@ export class DirectChatClient {
           senderName: sender?.name || message.senderName || null, senderAvatarUrl: sender?.avatarUrl || message.senderAvatarUrl || null };
       }),
     };
+  }
+  /** 推送帧缺内容/unknown/need_pull 时按消息 id 单条补拉；504 等无 id 推送按会话最新一页对账（同会话 60s 最多一次）。 */
+  async repairFromPush(requests, { signal, onPayload } = {}) {
+    for (const request of requests || []) {
+      const conversationId = request?.conversationId || null;
+      if (!conversationId || signal?.aborted) continue;
+      if (request.messageId) {
+        const key = `id:${request.messageId}`;
+        if (this.repairSeen.has(key)) continue;
+        this.repairSeen.add(key);
+        if (this.repairSeen.size > 4000) this.repairSeen.clear();
+        try {
+          const conversation = this.conversations.get(conversationId);
+          const local = conversation ? conversation.type === 1 : true;
+          const buffer = await this.mediaMessage(conversationId, request.messageId, { local, signal, lookup: true });
+          const normalized = normalizeChatPayload(buffer, { conversationId, conversationType: conversation?.type ?? 1,
+            endpoint: { kind: "chat_messages", pathname: "/v1/message/get_by_id" } });
+          writeWsDiag({ tag: "repair-by-id", conversationId, messageId: request.messageId,
+            got: normalized.messages?.length ?? 0, types: (normalized.messages || []).map(message => message.type) });
+          if (normalized.messages?.length) await onPayload(await this.enrichPayload(normalized, { signal }));
+        } catch (error) {
+          writeWsDiag({ tag: "repair-by-id-failed", conversationId, messageId: request.messageId,
+            error: String(error?.code || error?.message || error).slice(0, 160) });
+        }
+        continue;
+      }
+      if (request.kind === "latest") {
+        const last = this.latestPullAt.get(conversationId) || 0;
+        if (Date.now() - last < 60_000) continue;
+        this.latestPullAt.set(conversationId, Date.now());
+        try {
+          const conversation = this.conversations.get(conversationId);
+          if (!conversation) continue;
+          const cursor = String(BigInt(Date.now()) * 1000n);
+          const response = await this.request("/v1/message/get_by_conversation", 301,
+            [m(301, [s(1, conversationId), n(2, conversation.type), n(3, conversation.shortId), n(4, 1), n(5, cursor), n(6, 50)])], { signal });
+          const normalized = normalizeChatPayload(response.buffer, { conversationId, conversationType: conversation.type,
+            endpoint: { kind: "chat_messages", pathname: "/v1/message/get_by_conversation" } });
+          writeWsDiag({ tag: "repair-latest", conversationId, got: normalized.messages?.length ?? 0,
+            types: (normalized.messages || []).map(message => message.type).slice(0, 8) });
+          if (normalized.messages?.length) await onPayload(await this.enrichPayload(normalized, { signal }));
+        } catch (error) {
+          writeWsDiag({ tag: "repair-latest-failed", conversationId,
+            error: String(error?.code || error?.message || error).slice(0, 160) });
+        }
+      }
+    }
   }
   async request(pathname, command, body, { signal, headers, onDispatch = () => {} } = {}) {
     if (!DIRECT_IM_PATHS.has(pathname)) throw new DirectHistoryError("unsafe_url", "消息请求不在允许的接口内。");
@@ -536,8 +598,14 @@ export class DirectChatClient {
                 if (CHAT_TERMINAL_SESSION_ERRORS.has(error?.code)) { this.controller?.abort(); socket.terminate(); }
               });
             });
-            socket.on("message", (data, binary) => { try { const payload = normalizeChatSocketPayload(binary ? data : data.toString());
-              if (payload) void this.enrichPayload(payload, { signal }).then(onPayload).catch(onError); } catch (error) { onError(error); } });
+            socket.on("message", (data, binary) => { try {
+              const payload = normalizeChatSocketPayload(binary ? data : data.toString());
+              if (!payload) return;
+              if (payload.wsDiag) writeWsDiag(payload.wsDiag);
+              if (payload.pullRequests?.length) void this.repairFromPush(payload.pullRequests, { signal, onPayload });
+              const { pullRequests, wsDiag, ...clean } = payload;
+              void this.enrichPayload(clean, { signal }).then(onPayload).catch(onError);
+            } catch (error) { onError(error); } });
             socket.on("error", () => { onConnection("reconnecting"); });
             socket.on("close", () => { signal.removeEventListener("abort", abort); this.socket = null; resolve(); });
           });
