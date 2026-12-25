@@ -55,7 +55,6 @@ import {
   formatDay,
   formatLongDay,
   formatWhen,
-  hasAppUpdate,
   hourName,
   readActions,
   recordSummary,
@@ -72,7 +71,7 @@ import { alpha, workspaceColors as color, workspaceFonts as font } from "./works
 
 // 极简风格的采集器页：灰绿纸面上的白色圆角面板、发丝线、一种系统字体；森林绿是主按钮、数据和可点的字，墨黑是选中，
 // 绿只说「已连接」。和手绘版吃同一份 props、同一套规则（setupModel），一屏放下不滚动。
-// 各平台的账号登录都在左上这张卡里，选中哪个平台，记录和采集控制就换成哪一家的；导出、清除、应用更新收在设置里。
+// 各平台的账号登录都在左上这张卡里，选中哪个平台，记录和采集控制就换成哪一家的；导出、清除收在设置里。
 
 const web = Platform.OS === "web";
 const pointer = web ? ({ cursor: "pointer" } as object) : null;
@@ -101,7 +100,6 @@ const NO_RECORDS: PlatformRecords = { watch_history: [], liked_videos: [], favor
 const READ_ICONS: Record<ReadActionIcon, Icon> = { play: Play, pause: Pause, refresh: RefreshCw, eye: Eye, message: MessageCircle };
 
 export function MinimalSetupWorkspace({
-  appUpdate,
   archive,
   accounts,
   autoSyncEnabled,
@@ -201,12 +199,6 @@ export function MinimalSetupWorkspace({
             <View style={[styles.dot, connected && styles.dotOn]} />
             <Text numberOfLines={1} style={styles.statusText}>{setup.statusLine}</Text>
             {connected && platforms.directory ? <Text numberOfLines={1} style={styles.statusText} testID="login-summary">已登录 {loggedInPlatforms.length}/{platforms.available.length} 个平台</Text> : null}
-            {hasAppUpdate(appUpdate) ? (
-              <Pressable accessibilityLabel={`有新版本${appUpdate?.version ? ` v${appUpdate.version}` : ""}，在设置里更新`} accessibilityRole="button" onPress={() => onOpenPreferences("about")} style={(state) => [styles.pill, hovered(state) && styles.pillHover, pointer, ease("background-color", 140)]} testID="update-pill">
-                <View style={styles.pillDot} />
-                <Text numberOfLines={1} style={styles.pillText}>有新版本</Text>
-              </Pressable>
-            ) : null}
           </View>
           <View style={styles.topActions}>
             {/* 嵌在工作台里时，这两项由侧栏管 */}

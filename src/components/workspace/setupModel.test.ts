@@ -1,11 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 
-import type { DesktopUpdateState } from "../../desktopRuntime";
 import type { CollectorStatus } from "../../services/localCollector";
 import {
   accountBlockedReason,
   activeAccountLabel,
-  appUpdateAction,
   credentialsExpired,
   deriveSetup,
   desktopLoginNeeded,
@@ -15,7 +13,6 @@ import {
   formatWhen,
   hourName,
   recordSummary,
-  hasAppUpdate,
   platformReadActions,
   readActions,
   runReadCommand,
@@ -279,20 +276,6 @@ describe("账号与更新", () => {
     expect(accountBlockedReason({ ...none, sparkRenewing: true })).toContain("续火花");
   });
 
-  it("更新按钮按阶段换", () => {
-    const update = (over: Partial<DesktopUpdateState>): DesktopUpdateState => ({ phase: "idle", currentVersion: "1.5.1", version: null, releaseName: null, releaseDate: null, releaseNotes: null, progress: null, bytesPerSecond: null, transferred: null, total: null, message: "", error: null, checkedAt: null, manualDownload: false, ...over });
-    expect(appUpdateAction(update({ phase: "available", manualDownload: true }), false)).toEqual({ label: "去下载", kind: "download", disabled: false });
-    expect(appUpdateAction(update({ phase: "available" }), false)!.label).toBe("下载更新");
-    expect(appUpdateAction(update({ phase: "downloaded" }), true)).toEqual({ label: "采集完成后安装", kind: "install", disabled: true });
-    expect(appUpdateAction(update({ phase: "downloaded" }), false)!.label).toBe("重启并安装");
-    expect(appUpdateAction(update({ phase: "unsupported" }), false)).toBeNull();
-    expect(appUpdateAction(update({ phase: "checking" }), false)).toEqual({ label: "检查更新", kind: "check", disabled: true });
-    expect(appUpdateAction(update({ phase: "error" }), false)!.label).toBe("重试检查");
-    expect(hasAppUpdate(update({ phase: "available" }))).toBe(true);
-    expect(hasAppUpdate(update({ phase: "downloaded" }))).toBe(true);
-    expect(hasAppUpdate(update({ phase: "up-to-date" }))).toBe(false);
-    expect(hasAppUpdate(null)).toBe(false);
-  });
 });
 
 describe("日期说法", () => {
@@ -317,7 +300,7 @@ describe("日期说法", () => {
 });
 
 describe("diagnosticText", () => {
-  const base = { version: "1.49.0", userAgent: "UA/1", appStyle: "minimal", error: null, update: null, now: new Date("2026-11-14T00:00:00Z") };
+  const base = { version: "1.49.0", userAgent: "UA/1", appStyle: "minimal", error: null, now: new Date("2026-11-14T00:00:00Z") };
 
   it("carries version, system, collector state and the error on screen", () => {
     const text = diagnosticText({

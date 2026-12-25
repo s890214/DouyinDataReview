@@ -1,4 +1,3 @@
-import type { DesktopUpdateState } from "../../desktopRuntime";
 import type { PlatformAccount } from "../../services/contentWorkspace";
 import { canReadCollector, collectorAccountName, type CollectorAccounts, type CollectorStatus } from "../../services/localCollector";
 
@@ -295,27 +294,6 @@ export function tipNotes(state: TipInput, layout: "sketch" | "minimal" = "sketch
   ];
 }
 
-// ---------- 应用更新 ----------
-
-export interface AppUpdateAction {
-  label: string;
-  kind: "download" | "install" | "check";
-  disabled: boolean;
-}
-
-/** 更新面板上那一个按钮：有新版就下载（或去发布页），下好了就重启安装（采集中先不装），其余时候检查更新 */
-export function appUpdateAction(state: DesktopUpdateState, busy: boolean): AppUpdateAction | null {
-  if (state.phase === "available") return { label: state.manualDownload ? "去下载" : "下载更新", kind: "download", disabled: false };
-  if (state.phase === "downloaded") return { label: busy ? "采集完成后安装" : "重启并安装", kind: "install", disabled: busy };
-  if (state.phase === "unsupported") return null;
-  return { label: state.phase === "error" ? "重试检查" : "检查更新", kind: "check", disabled: state.phase === "checking" || state.phase === "downloading" };
-}
-
-/** 有可装的新版本（顶栏挂一个小提示） */
-export function hasAppUpdate(state: DesktopUpdateState | null): boolean {
-  return state?.phase === "available" || state?.phase === "downloaded";
-}
-
 // ---------- 诊断信息 ----------
 
 export interface DiagnosticInput {
@@ -326,7 +304,6 @@ export interface DiagnosticInput {
   status: CollectorStatus | null;
   /** 页面上正显示的那句报错 */
   error: string | null;
-  update: DesktopUpdateState | null;
   now?: Date;
 }
 
@@ -334,7 +311,7 @@ export interface DiagnosticInput {
  * 状态里的 account 整个不取，也碰不到 Cookie、令牌和记录内容。 */
 // ponytail: 只带眼前这一次的状态和报错，不留历史；要「最近几次错误码」再让采集器记一个环形日志。
 // ponytail: 系统版本取自 UA，是冻结值（Win11 也写 NT 10.0）；要精确版本再走主进程 os.release()。
-export function diagnosticText({ version, userAgent, appStyle, connected, status, error, update, now = new Date() }: DiagnosticInput): string {
+export function diagnosticText({ version, userAgent, appStyle, connected, status, error, now = new Date() }: DiagnosticInput): string {
   // 提示语里唯一会带出昵称的是「账号对不上」那句，昵称在引号里；引号内容一律打码，错误码已经够定位
   const safe = (text: string | null | undefined) => text?.trim().replace(/「[^」]*」/gu, "「…」") || "无";
   const lines = [
@@ -359,7 +336,6 @@ export function diagnosticText({ version, userAgent, appStyle, connected, status
     );
   }
   lines.push(`页面报错：${safe(error)}`);
-  if (update) lines.push(`应用更新：${update.phase}${update.error ? `，${update.error}` : ""}`);
   return lines.join("\n");
 }
 

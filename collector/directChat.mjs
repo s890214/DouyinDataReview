@@ -59,6 +59,7 @@ const CHAT_TERMINAL_SESSION_ERRORS = new Set([
 const WS_DIAG_DIR = join(homedir(), ".local", "share", "douyin-chat");
 const WS_DIAG_FILE = join(WS_DIAG_DIR, "ws-diag.jsonl");
 function writeWsDiag(entry) {
+  if (process.env.VITEST) return;
   try {
     mkdirSync(WS_DIAG_DIR, { recursive: true });
     try { if (statSync(WS_DIAG_FILE).size > 4_000_000) renameSync(WS_DIAG_FILE, `${WS_DIAG_FILE}.1`); } catch { /* 首次写入还没有文件 */ }

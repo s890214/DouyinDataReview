@@ -51,7 +51,6 @@ import {
 } from "lucide-react-native";
 
 import type { PersonalRecordCollection, PersonalRecordType } from "../../domain/personalRecords";
-import type { DesktopUpdateState } from "../../desktopRuntime";
 import { platformLabels, withPlatform } from "../../services/contentWorkspace";
 import type { CollectorAccounts, CollectorStatus } from "../../services/localCollector";
 import type { PlatformRecords } from "../../services/platformCollect";
@@ -63,7 +62,6 @@ import { FirstScreenLogin, type BrowserConnectionPanelProps, type DesktopLogin, 
 import { activeAccount, PlatformAccountList, usePlatformCollect, type SetupPlatforms } from "./PlatformAccountList";
 import { DouyinLoginModal, PlatformQrLoginPanel } from "./PlatformQrLoginCard";
 import {
-  appUpdateAction,
   deriveSetup,
   formatDate,
   formatDay,
@@ -146,10 +144,6 @@ export interface SetupWorkspaceProps {
   appStyle: AppStyle;
   /** 打开设置面板（风格、自动补读、账号、数据、更新都在里面）；section 是先滚到哪一节 */
   onOpenPreferences: (section?: SettingsSection) => void;
-  appUpdate: DesktopUpdateState | null;
-  onCheckAppUpdate: () => Promise<void>;
-  onDownloadAppUpdate: () => Promise<void>;
-  onInstallAppUpdate: () => Promise<void>;
   /** 桌面版：首屏直接扫码登录，采集器在后台自己连（没连上时 token 为 null）；网页版是 null，照旧填地址、点连接 */
   desktopLogin: DesktopLogin | null;
   /** 嵌在工作台外壳里当一页：品牌名换成页名，「设置」「进入工作台」由侧栏管，档位按自己量到的大小算而不是窗口 */
@@ -292,10 +286,6 @@ function SketchSetupWorkspace({
   status,
   stoppingSync,
   switchingAccount,
-  appUpdate,
-  onCheckAppUpdate,
-  onDownloadAppUpdate,
-  onInstallAppUpdate,
   desktopLogin,
   embedded,
   platforms,
@@ -447,7 +437,7 @@ function SketchSetupWorkspace({
             <SketchBox seed="card-archive" fill={C.card} style={[styles.card, cardPad]}>
               <Tape seed="tape-3" />
               <View testID="archive-card">
-                <CardHead icon={archive?.loaded ? undefined : FileArchive} done={Boolean(archive?.loaded)} title={archive?.name ?? "导入个人档案"} plainTitle={Boolean(archive)} detail={archive?.detail ?? "JSON 或 ZIP，只在本次打开时读取"} detailLines={appUpdate ? (tight ? 3 : 4) : tight ? 6 : 8} size={narrow ? "small" : roomy ? "large" : "medium"} />
+                <CardHead icon={archive?.loaded ? undefined : FileArchive} done={Boolean(archive?.loaded)} title={archive?.name ?? "导入个人档案"} plainTitle={Boolean(archive)} detail={archive?.detail ?? "JSON 或 ZIP，只在本次打开时读取"} detailLines={tight ? 6 : 8} size={narrow ? "small" : roomy ? "large" : "medium"} />
                 <View style={styles.smallRow}>
                   <SketchButton seed="archive-pick" compact={narrow} disabled={pickingArchive} busy={pickingArchive} icon={FileArchive} kind="small" label={archive ? "重新选择" : "选择文件"} onPress={() => void onPickArchive()} />
                   {archive?.mergeable && !pickingArchive ? <SketchButton seed="archive-merge" compact={narrow} disabled={busy} icon={Database} kind="small" label="并入本机记录" onPress={onMergeArchive} /> : null}
@@ -461,7 +451,6 @@ function SketchSetupWorkspace({
                 {web ? <SketchButton seed="tool-export" compact={narrow} disabled={!connected} icon={Download} kind="small" label="导出数据" onPress={onExportData} /> : null}
                 <SketchButton seed="tool-clear" compact={narrow} disabled={!(counts.watch + counts.liked + counts.favorite) || busy} icon={Trash2} kind="small" label="清除本地记录" onPress={onClearCache} />
               </View>
-              {appUpdate ? <AppUpdatePanel busy={busy} compact={narrow} onCheck={onCheckAppUpdate} onDownload={onDownloadAppUpdate} onInstall={onInstallAppUpdate} short={short} state={appUpdate} tight={tight} /> : null}
             </SketchBox>
           </View>
         </View>
@@ -1090,52 +1079,6 @@ function ChatProgress({ progress }: { progress: CollectorStatus["progress"] }) {
       <Text numberOfLines={1} style={styles.meta}>聊天历史整理</Text>
       <View style={styles.flex}><SketchProgress percent={percent} seed="chat-progress" /></View>
       <Hand numberOfLines={1} style={styles.progressValue}>{progress.total > 0 ? `会话 ${progress.current}/${progress.total}` : "正在读取会话列表"}</Hand>
-    </View>
-  );
-}
-
-function AppUpdatePanel({
-  busy,
-  compact,
-  onCheck,
-  onDownload,
-  onInstall,
-  short,
-  state,
-  tight,
-}: {
-  busy: boolean;
-  compact: boolean;
-  onCheck: () => Promise<void>;
-  onDownload: () => Promise<void>;
-  onInstall: () => Promise<void>;
-  short: boolean;
-  state: DesktopUpdateState;
-  tight: boolean;
-}) {
-  const checking = state.phase === "checking";
-  const downloading = state.phase === "downloading";
-  const rule = appUpdateAction(state, busy);
-  const action = rule ? { ...rule, icon: rule.kind === "download" ? Download : RefreshCw, onPress: rule.kind === "download" ? onDownload : rule.kind === "install" ? onInstall : onCheck } : null;
-  const percent = state.progress === null ? null : Math.round(Math.max(0, Math.min(100, state.progress)));
-  const fresh = state.version && state.phase !== "up-to-date";
-  return (
-    <View style={[styles.update, short && styles.updateShort]}>
-      <HRule seed="update-rule" color={C.pencil} style={styles.updateRule} />
-      <View style={styles.updateHead}>
-        <View style={styles.flex}>
-          <View style={styles.updateTitleRow}><Hand style={styles.updateTitle}>应用更新</Hand>{fresh ? <Hand style={styles.updateBadge}>有新版!</Hand> : null}</View>
-          <Text style={styles.fine}>当前 v{state.currentVersion}</Text>
-        </View>
-        {state.phase === "error" && state.manualDownload ? (
-          <SketchButton compact={compact} icon={Download} kind="small" label="手动下载" onPress={() => void onDownload()} seed="update-manual" />
-        ) : null}
-        {action ? <SketchButton accessibilityLabel={action.label} busy={checking || downloading} compact={compact} disabled={action.disabled} icon={action.icon} kind="small" label={action.label} onPress={() => void action.onPress()} seed="update-action" /> : null}
-      </View>
-      <Text numberOfLines={tight ? 1 : 2} style={styles.meta}>{state.message}</Text>
-      {fresh ? <Text numberOfLines={1} style={styles.updateTarget}>目标版本 v{state.version}{state.releaseName ? ` · ${state.releaseName}` : ""}</Text> : null}
-      {state.error ? <Text numberOfLines={tight ? 1 : 2} style={styles.updateError}>{state.error}</Text> : null}
-      {percent !== null && (downloading || state.phase === "downloaded") ? <View accessibilityLabel={`更新下载进度 ${percent}%`} accessibilityRole="progressbar" accessibilityValue={{ min: 0, max: 100, now: percent }}><SketchProgress percent={percent} seed="update-progress" /></View> : null}
     </View>
   );
 }

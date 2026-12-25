@@ -1,15 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
-  checkDesktopUpdates,
-  downloadDesktopUpdate,
   getDesktopOpenAtLogin,
   getDesktopQuitOnClose,
-  getDesktopUpdateState,
-  installDesktopUpdate,
   setDesktopOpenAtLogin,
   setDesktopQuitOnClose,
-  subscribeDesktopUpdateState,
 } from "./desktopRuntime";
 
 // 测试跑在 node 里，没有 window；要模拟 Electron 预加载桥时临时挂一个
@@ -19,16 +14,6 @@ function withBridge(bridge: Record<string, unknown>) {
 
 afterEach(() => {
   vi.unstubAllGlobals();
-});
-
-describe("desktop update bridge", () => {
-  it("is a no-op outside the Electron preload bridge", async () => {
-    expect(await getDesktopUpdateState()).toBeNull();
-    expect(await checkDesktopUpdates()).toBeNull();
-    expect(await downloadDesktopUpdate()).toBeNull();
-    expect(await installDesktopUpdate()).toBe(false);
-    expect(() => subscribeDesktopUpdateState(() => undefined)).not.toThrow();
-  });
 });
 
 describe("open at login bridge", () => {

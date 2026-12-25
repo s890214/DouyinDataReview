@@ -3,7 +3,7 @@ import { ActivityIndicator, Image, Linking, Modal, Platform, Pressable, ScrollVi
 import Svg, { Circle } from "react-native-svg";
 import { Check, Copy, Download, FolderOpen, Puzzle, RefreshCw, Trash2, X, type LucideIcon } from "lucide-react-native";
 
-import { canDragDesktopExtension, getDesktopOpenAtLogin, getDesktopQuitOnClose, getDesktopVideoDownloadDirectory, openDesktopVideoDownloadDirectory, setDesktopOpenAtLogin, setDesktopQuitOnClose, startDesktopExtensionDrag, type DesktopUpdateState } from "../../desktopRuntime";
+import { canDragDesktopExtension, getDesktopOpenAtLogin, getDesktopQuitOnClose, getDesktopVideoDownloadDirectory, openDesktopVideoDownloadDirectory, setDesktopOpenAtLogin, setDesktopQuitOnClose, startDesktopExtensionDrag } from "../../desktopRuntime";
 import { APP_PALETTES, APP_STYLES, loadAppStyleFonts, loadFeedWords, saveFeedWords, STORY_STYLES, type AppPalette, type AppStyle, type StoryStyle } from "../../services/appStyle";
 import { readFeedPreferences } from "../../services/feedPreferences";
 import { usageAutoSettings, type UsageAutoSettings } from "../../services/usageSessions";
@@ -19,7 +19,7 @@ import { ease, revealFrom, ws } from "./motion";
 import { RELEASE_NOTES } from "./releaseNotes";
 import { platformLabels, workspaceRequest, type ContentPlatform } from "../../services/contentWorkspace";
 import { useWorkspaceRead } from "./ContentWorkspaceControls";
-import { appUpdateAction, diagnosticText } from "./setupModel";
+import { diagnosticText } from "./setupModel";
 import { alpha, palettes, workspaceColors as color, workspaceFonts as font, workspaceRadii as radius } from "./workspaceTheme";
 import type { BrowserConnectionPanelProps } from "./BrowserConnectionPanel";
 
@@ -53,12 +53,8 @@ export interface SettingsDialogProps {
   /** 有本地记录且采集器不忙时才能清除 */
   canClear: boolean;
   onClearCache: () => void;
-  appUpdate: DesktopUpdateState | null;
-  /** 采集器正在读取：下好的更新先不装，按钮写「采集完成后安装」（和采集器页的更新面板一样） */
+  /** 采集器正在连接：连接按钮先禁用，按钮写「正在连接」 */
   installBlocked?: boolean;
-  onCheckAppUpdate: () => Promise<void>;
-  onDownloadAppUpdate: () => Promise<void>;
-  onInstallAppUpdate: () => Promise<void>;
   /** 「复制诊断信息」要带上的采集器状态和页面上正显示的报错 */
   collectorStatus?: CollectorStatus | null;
   collectorError?: string | null;
@@ -869,11 +865,11 @@ function McpAccess({ appStyle, connection }: { appStyle: AppStyle; connection: {
   );
 }
 
-function About({ appStyle, appUpdate, collectorError = null, collectorStatus = null, connected, feedbackUrl = null, installBlocked = false, onCheckAppUpdate, onDownloadAppUpdate, onInstallAppUpdate }: SettingsDialogProps) {
+function About({ appStyle, collectorError = null, collectorStatus = null, connected, feedbackUrl = null }: SettingsDialogProps) {
   const [copied, setCopied] = useState(false);
   const copyDiagnostics = () => void copyText(diagnosticText({
-    version: appUpdate?.currentVersion ?? RELEASE_NOTES[0]?.version ?? null, userAgent: navigator.userAgent, appStyle,
-    connected, status: collectorStatus, error: collectorError, update: appUpdate,
+    version: RELEASE_NOTES[0]?.version ?? null, userAgent: navigator.userAgent, appStyle,
+    connected, status: collectorStatus, error: collectorError,
   })).then(setCopied);
   const feedback = (
     <>
@@ -908,64 +904,13 @@ function About({ appStyle, appUpdate, collectorError = null, collectorStatus = n
       </View>
     </View>
   );
-  if (!appUpdate) {
-    return (
-      <>
-        <View style={styles.row}>
-          <RowCopy detail="浏览器里打开时没有自动更新。" title="应用更新" />
-        </View>
-        {feedback}
-        {releaseNotes}
-      </>
-    );
-  }
-  const action = appUpdateAction(appUpdate, installBlocked);
-  const working = appUpdate.phase === "checking" || appUpdate.phase === "downloading";
-  const fresh = Boolean(appUpdate.version) && appUpdate.phase !== "up-to-date";
-  // 状态文字里已经带了版本号就不再重复；Release 名字就是版本号（v1.6.0）时也不加括号
-  const target = appUpdate.version ? `v${appUpdate.version}` : "";
-  const releaseLabel = appUpdate.releaseName && appUpdate.releaseName.replace(/^v/iu, "") !== appUpdate.version ? `（${appUpdate.releaseName}）` : "";
-  const percent = appUpdate.progress === null ? null : Math.round(Math.max(0, Math.min(100, appUpdate.progress)));
-  const run = action?.kind === "download" ? onDownloadAppUpdate : action?.kind === "install" ? onInstallAppUpdate : onCheckAppUpdate;
   return (
     <>
-      {appUpdate.currentVersion ? (
-        <View style={styles.row}>
-          <RowCopy title="当前版本" />
-          <Text style={styles.value} testID="settings-version">v{appUpdate.currentVersion}</Text>
-        </View>
-      ) : null}
       <View style={styles.row}>
-        <View style={styles.copy}>
-          <Text style={styles.rowTitle}>应用更新</Text>
-          <Text accessibilityLiveRegion="polite" style={styles.detail}>{appUpdate.message}</Text>
-          {fresh && !appUpdate.message.includes(target) ? <Text style={styles.updateTarget}>可以更新到 {target}{releaseLabel}</Text> : null}
-          {appUpdate.error ? <Text accessibilityRole="alert" style={styles.error}>{appUpdate.error}</Text> : null}
-          {percent !== null && (appUpdate.phase === "downloading" || appUpdate.phase === "downloaded") ? (
-            <View accessibilityLabel={`更新下载进度 ${percent}%`} accessibilityRole="progressbar" accessibilityValue={{ min: 0, max: 100, now: percent }} style={styles.progressRow}>
-              <View style={styles.progressTrack}><View style={[styles.progressFill, { width: `${percent}%` }]} /></View>
-              <Text style={styles.progressText}>{percent}%</Text>
-            </View>
-          ) : null}
-        </View>
-        {appUpdate.phase === "error" && appUpdate.manualDownload ? (
-          <Button appStyle={appStyle} label="手动下载" icon={Download} onPress={() => void onDownloadAppUpdate()} testID="settings-update-manual" />
-        ) : null}
-        {action ? (
-          <Button
-            appStyle={appStyle}
-            busy={working}
-            disabled={action.disabled}
-            icon={action.kind === "download" ? Download : RefreshCw}
-            kind={action.kind === "check" ? "secondary" : "primary"}
-            label={action.label}
-            onPress={() => void run()}
-            testID="settings-update"
-          />
-        ) : null}
+        <RowCopy title="当前版本" />
+        <Text style={styles.value} testID="settings-version">v{RELEASE_NOTES[0]?.version ?? ""}</Text>
       </View>
       {feedback}
-      {/* 更新记录有好几版、很长，放最后，别把更新按钮挤下去 */}
       {releaseNotes}
     </>
   );

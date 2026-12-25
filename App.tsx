@@ -92,18 +92,12 @@ import {
   importPersonalArchive,
 } from "./src/services/importPersonalArchive";
 import {
-  checkDesktopUpdates,
-  downloadDesktopUpdate,
   getDesktopCollectorConfig,
-  getDesktopUpdateState,
-  installDesktopUpdate,
   isDesktopApp,
   isDesktopWindowHidden,
   notifyDesktopBackgroundSyncBlocked,
   subscribeDesktopBackgroundSync,
-  subscribeDesktopUpdateState,
   trackDesktopWindowVisibility,
-  type DesktopUpdateState,
 } from "./src/desktopRuntime";
 import { shouldAutoSync, shouldSuppressBrowserLoginAutoSync } from "./src/services/autoSync";
 import { createChatAutomaticRequestTracker, createChatStartupRequest } from "./src/services/chatStartup";
@@ -393,7 +387,6 @@ function AppContent() {
   const [identity, setIdentity] = useState<UserIdentity[] | null>(() => (Platform.OS === "web" ? loadIdentity() : ["viewer"]));
   // 顶栏「去抖音搜」带进探索页的词
   const [exploreQuery, setExploreQuery] = useState<{ text: string; key: number } | null>(null);
-  const [appUpdate, setAppUpdate] = useState<DesktopUpdateState | null>(null);
   // 内容年志入口卡的地址；非空时以应用内 iframe 盖在工作台上（见 StoryFrame）
   const [storySrc, setStorySrc] = useState<string | null>(null);
   // 盖在工作台上的那一页的标题和首帧底色：年度回顾是浅色页，别先闪一下内容年志的深色底
@@ -484,7 +477,6 @@ function AppContent() {
   const chatCollectionInFlightRef = useRef(false);
   const chatPollRequestRef = useRef<number | null>(null);
   const chatBusyRequestRef = useRef<number | null>(null);
-  const appUpdateActionRef = useRef(false);
 
   // 只记录新增探索页的位置；刷新可直接回来，原有页面的启动流程保持不变。
   useEffect(() => {
@@ -507,52 +499,6 @@ function AppContent() {
     downloadRequestRef.current += 1;
     downloadInFlightRef.current.clear();
   }, []);
-
-  useEffect(() => {
-    let active = true;
-    const unsubscribe = subscribeDesktopUpdateState((state) => {
-      if (active) setAppUpdate(state);
-    });
-    void getDesktopUpdateState().then((state) => {
-      if (active && state) setAppUpdate(state);
-    });
-    return () => {
-      active = false;
-      unsubscribe();
-    };
-  }, []);
-
-  async function checkForAppUpdates() {
-    if (appUpdateActionRef.current) return;
-    appUpdateActionRef.current = true;
-    try {
-      const state = await checkDesktopUpdates();
-      if (state) setAppUpdate(state);
-    } finally {
-      appUpdateActionRef.current = false;
-    }
-  }
-
-  async function downloadAppUpdate() {
-    if (appUpdateActionRef.current) return;
-    appUpdateActionRef.current = true;
-    try {
-      const state = await downloadDesktopUpdate();
-      if (state) setAppUpdate(state);
-    } finally {
-      appUpdateActionRef.current = false;
-    }
-  }
-
-  async function installAppUpdate() {
-    if (appUpdateActionRef.current) return;
-    appUpdateActionRef.current = true;
-    try {
-      await installDesktopUpdate();
-    } finally {
-      appUpdateActionRef.current = false;
-    }
-  }
 
   // 整体风格：主题 CSS 变量挂在 <html data-style> 上，内容库与持续报告一起换；采集器页在极简下换成极简版式，其余风格是那套手绘纸面。
   // 用 layout effect 是为了在首帧绘制前就把变量表和 data-style 挂上，否则第一帧没有颜色。
@@ -2470,10 +2416,6 @@ function AppContent() {
       status={collectorStatus}
       stoppingSync={stoppingSync}
       switchingAccount={switchingAccount}
-      appUpdate={appUpdate}
-      onCheckAppUpdate={checkForAppUpdates}
-      onDownloadAppUpdate={downloadAppUpdate}
-      onInstallAppUpdate={installAppUpdate}
       embedded={storyMode}
       platforms={setupPlatforms}
       browserLogin={browserConnection ? { ...browserConnection, blocked: Boolean(loginBlocked) } : null}
@@ -2599,7 +2541,7 @@ function AppContent() {
               { key: "kuaishou", label: "快手", on: Boolean(ksAccount?.loggedIn), note: ksAccount?.loggedIn ? ksAccount.nickname ?? "已登录" : kuaishouEnabled ? "还没登录" : "没装", onPress: () => kuaishouEnabled ? openAccounts("kuaishou", !ksAccount?.loggedIn) : openPreferences("platforms") },
               { key: "heybox", label: "小黑盒", on: heyboxEnabled, note: heyboxEnabled ? "已添加" : "没装", onPress: () => heyboxEnabled ? openAccounts("heybox") : openPreferences("platforms") },
             ],
-            version: `v${appUpdate?.currentVersion ?? RELEASE_NOTES[0]?.version ?? ""}`,
+            version: `v${RELEASE_NOTES[0]?.version ?? ""}`,
           }}
           busy={collectorBusy}
           chatConversations={displaySnapshot?.chatConversations ?? NO_CHAT_CONVERSATIONS}
@@ -2706,11 +2648,7 @@ function AppContent() {
         onExportData={exportCurrentData}
         canClear={workspaceRecords.watch_history.length + workspaceRecords.liked_videos.length + workspaceRecords.favorite_videos.length > 0 && !collectorBusy}
         onClearCache={clearCurrentRecords}
-        appUpdate={appUpdate}
         installBlocked={collectorBusy}
-        onCheckAppUpdate={checkForAppUpdates}
-        onDownloadAppUpdate={downloadAppUpdate}
-        onInstallAppUpdate={installAppUpdate}
         collectorStatus={collectorStatus}
         collectorError={collectorError}
         feedbackUrl={siteNotices?.feedbackUrl ?? null}

@@ -1,5 +1,4 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, powerMonitor, session, shell, Tray } from "electron";
-import electronUpdater from "electron-updater";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,9 +6,6 @@ import { fileURLToPath } from "node:url";
 import { MCP_BRIDGE } from "../collector/assistant/index.mjs";
 import { browserDirectories, connectExternalBrowser } from "../collector/browserConnection.mjs";
 import { startCollectorServer } from "../collector/server.mjs";
-import { createAppUpdateController } from "./appUpdater.mjs";
-import { DesktopUpdateProvider } from "./updateProvider.mjs";
-import { DOWNLOAD_MIRRORS, RELEASE_REPOSITORY } from "../docs/downloadSources.mjs";
 import { extensionVersion, syncFeedExtension } from "./feedExtension.mjs";
 import { createInAppBrowserConnector } from "./inAppBrowser.mjs";
 import { startStaticServer } from "./staticServer.mjs";
@@ -48,8 +44,6 @@ const COLLECTOR_PORT = 47652;
 
 let mainWindow = null;
 let desktopRuntime = null;
-let appUpdateController = null;
-let updateInstallRequested = false;
 let shutdownStarted = false;
 let quitting = false;
 let tray = null;
@@ -353,43 +347,6 @@ async function launch() {
     ? Menu.buildFromTemplate([{ role: "appMenu" }, { role: "editMenu" }, { role: "windowMenu" }])
     : null);
   desktopRuntime = await startDesktopRuntime();
-  // electron-updater must be created after Electron is ready. In development
-  // we intentionally do not touch its singleton, so `npm run desktop` never
-  // tries to read a missing app-update.yml.
-  const updater = app.isPackaged ? electronUpdater.autoUpdater : null;
-  if (updater) {
-    const updateSession = session.fromPartition("electron-updater", { cache: false });
-    const [owner, repo] = RELEASE_REPOSITORY.split("/");
-    updater.setFeedURL({
-      provider: "custom", updateProvider: DesktopUpdateProvider, owner, repo,
-      fetch: (url, options) => updateSession.fetch(url, options),
-    });
-    if (process.platform === "win32") {
-      // 应用内下载沿用官方清单里的 sha512 校验安装包。
-      updateSession.webRequest.onBeforeRequest(
-        { urls: [`https://github.com/${RELEASE_REPOSITORY}/releases/download/*`] },
-        ({ url }, callback) => callback(url.endsWith(".exe") ? { redirectURL: DOWNLOAD_MIRRORS[0] + url } : {}),
-      );
-    }
-  }
-  appUpdateController = createAppUpdateController({
-    updater,
-    isPackaged: app.isPackaged,
-    platform: process.platform,
-    currentVersion: APP_VERSION,
-    hasUpdateConfig: () => existsSync(path.join(process.resourcesPath, "app-update.yml")),
-    emit: (state) => {
-      if (state.phase === "error") updateInstallRequested = false;
-      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("desktop:app-update-state", state);
-    },
-    openDownloadPage: url => shell.openExternal(url),
-    beforeInstall: async () => {
-      // The updater schedules app.quit() only after it has accepted the
-      // downloaded installer. Stop the local services from before-quit so a
-      // failed installer launch leaves the current session usable.
-      updateInstallRequested = true;
-    },
-  });
   // 设置页上的扩展图标被拖起来：把扩展文件夹交给系统拖放，用户放进浏览器扩展页就装上了（开发者模式下浏览器认拖进来的文件夹）
   ipcMain.on("desktop:start-extension-drag", (event) => {
     try {
@@ -426,10 +383,6 @@ async function launch() {
     baseUrl: desktopRuntime?.collector.baseUrl,
     pairingCode: desktopRuntime?.collector.getPairingCode(),
   }));
-  ipcMain.handle("desktop:get-app-update-state", () => appUpdateController?.getState() ?? null);
-  ipcMain.handle("desktop:check-for-app-updates", () => appUpdateController?.check() ?? null);
-  ipcMain.handle("desktop:download-app-update", () => appUpdateController?.download() ?? null);
-  ipcMain.handle("desktop:install-app-update", () => appUpdateController?.install() ?? false);
   // 正常启动时页面挂载比窗口 show() 早，这时直接看 isVisible() 会答「不可见」，被当成后台启动
   ipcMain.handle("desktop:is-window-visible", () => lastOnScreen ?? !launchedHidden);
   // 设置面板里的「开机后在后台运行」；不支持登录项的平台答 null，页面就不显示这一行
@@ -461,7 +414,6 @@ async function launch() {
   powerMonitor.on("resume", () => { usageAsleep = false; syncUsagePower(); });
   powerMonitor.on("lock-screen", () => { usageLocked = true; syncUsagePower(); });
   powerMonitor.on("unlock-screen", () => { usageLocked = false; syncUsagePower(); });
-  appUpdateController.start();
 }
 
 // 其他平台的旧 MCP 配置也不申请单实例锁，不唤醒已有窗口。
@@ -489,9 +441,7 @@ app.on("before-quit", (event) => {
   if (shutdownStarted || !desktopRuntime) return;
   event.preventDefault();
   shutdownStarted = true;
-  appUpdateController?.dispose();
   void stopDesktopRuntime().finally(() => {
-    if (updateInstallRequested) app.quit();
-    else app.exit(0);
+    app.exit(0);
   });
 });
