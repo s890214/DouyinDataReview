@@ -109,7 +109,7 @@ export async function verifyReleasePackage(resourcesDirectory, { sourceDirectory
     "collector/browserConnection.mjs", "collector/readPermissions.mjs", "collector/openBrowserDebugging.ps1", "collector/server.mjs",
     "collector/licenses/abogus-Apache-2.0.txt", "desktop/main.mjs", "desktop/inAppBrowser.mjs", "desktop/feedExtension.mjs",
     "extension/filter.js", // 刷视频和扩展共用的词条匹配，采集器一启动就要加载
-    "desktop/updateProvider.mjs", "docs/downloadSources.mjs", "collector/platformPacks.mjs", "build/platform-packs.json",
+    "docs/downloadSources.mjs", "collector/platformPacks.mjs", "build/platform-packs.json",
     "node_modules/ws/index.js",
     "collector/downloadModes.json", "node_modules/mediabunny/dist/modules/src/index.js",
     "node_modules/ws/wrapper.mjs", "node_modules/ws/lib/websocket.js",
