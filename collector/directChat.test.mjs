@@ -1,5 +1,6 @@
+import { createCipheriv, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -12,7 +13,7 @@ import { createEmptyRecords } from "./normalizer.mjs";
 
 const cid="0:1:123:456", gid="0:2:group", serverId="7654321098765432199";
 const conversation=()=>({id:cid,shortId:"7654321098765432100",type:1,ticket:"fake-conversation-ticket",kind:"friend",name:"好友"});
-afterEach(()=>vi.useRealTimers());
+afterEach(()=>{vi.useRealTimers();vi.unstubAllGlobals();});
 function handler(url,options) {
   if(url.pathname.includes("/query/user/")) return {payload:{status_code:0,user_uid:"123",id:"9876543210123456789"}};
   if(url.pathname.includes("/user/profile/other/")) return {payload:{status_code:0,user:{uid:url.searchParams.get("user_id"),nickname:"联系人资料",
@@ -556,5 +557,34 @@ describe("production HTTP chat entry",()=>{
       await expect(collector.sendChatMessage({ requestId: "req-collector-kick-1", conversationId: cid, text: "hi" }))
         .rejects.toMatchObject({ code: "chat_send_disabled", status: 403 });
     } finally { await collector.close(); await api.close(); }
+  });
+});
+
+describe("chat image auto save",()=>{
+  it("writes decoded preview and original into the media directory right away",async()=>{
+    const dir=await mkdtemp(path.join(tmpdir(),"dcm-"));
+    process.env.DOUYIN_CHAT_MEDIA_DIR=dir;
+    const key=randomBytes(32);
+    const previewBytes=Buffer.concat([Buffer.from("89504e470d0a1a0a","hex"),Buffer.alloc(8,1)]);
+    const originalBytes=Buffer.concat([Buffer.from("ffd8ffe000104a46494600010100000100010000","hex"),Buffer.alloc(8,2)]);
+    const mid="7654321098765432101";
+    const resource={large_url_list:["https://p3-sign.douyinpic.com/a~tplv-x-get:large.image"],origin_url_list:["https://p3-sign.douyinpic.com/a~tplv-x-get:.image"],skey:key.toString("hex")};
+    const seal=b=>{const iv=randomBytes(12);const c=createCipheriv("aes-256-gcm",key,iv);return Buffer.concat([iv,c.update(b),c.final(),c.getAuthTag()]);};
+    const body=[s(1,cid),n(2,1),n(3,mid),n(6,27),n(7,456),s(8,JSON.stringify({aweType:2702,resource_url:resource}))];
+    const {api}=directApiFixture(url=>{
+      if(url.pathname.includes("get_message_by_server_id")) return {buffer:imResponse(211,[m(1,[m(2,body)])])};
+      throw new Error(`unexpected ${url.pathname}`);
+    });
+    vi.stubGlobal("fetch",async url=>new Response(url===resource.origin_url_list[0]?seal(originalBytes):seal(previewBytes)));
+    const chat=new DirectChatClient(api);
+    chat.conversations.set(cid,conversation());
+    try{
+      await chat.persistImageMedia([{id:mid,type:"image",conversationId:cid,conversationType:"friend"}]);
+      expect((await readFile(path.join(dir,`${mid}.png`))).equals(previewBytes)).toBe(true);
+      expect((await readFile(path.join(dir,`${mid}.orig.jpg`))).equals(originalBytes)).toBe(true);
+    }finally{
+      delete process.env.DOUYIN_CHAT_MEDIA_DIR;
+      await chat.close();await api.close();await rm(dir,{recursive:true,force:true});
+    }
   });
 });

@@ -1,5 +1,5 @@
 import { createHash, randomInt, randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -65,6 +65,18 @@ function writeWsDiag(entry) {
     try { if (statSync(WS_DIAG_FILE).size > 4_000_000) renameSync(WS_DIAG_FILE, `${WS_DIAG_FILE}.1`); } catch { /* 首次写入还没有文件 */ }
     appendFileSync(WS_DIAG_FILE, `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`, { mode: 0o600 });
   } catch { /* 诊断日志绝不能影响接收 */ }
+}
+
+// 收到图片消息后立刻解密另存（预览 webp + 原图），撤回/失效前落盘；路径与导出侧脚本一致。
+const chatMediaDirectory = () => process.env.DOUYIN_CHAT_MEDIA_DIR
+  || join(homedir(), ".local", "share", "douyin-chat", "media");
+const CHAT_IMAGE_EXT = { "image/webp": "webp", "image/jpeg": "jpg", "image/png": "png", "image/gif": "gif",
+  "image/avif": "avif", "image/heic": "heic", "image/heif": "heif" };
+function writeChatMediaFile(directory, name, data) {
+  const file = join(directory, name);
+  writeFileSync(file, Buffer.from(data), { mode: 0o600 });
+  try { chmodSync(file, 0o600); } catch { /* 权限收不上也不影响文件本身 */ }
+  return file;
 }
 
 export class DirectChatClient {
@@ -138,6 +150,38 @@ export class DirectChatClient {
       }),
     };
   }
+  /** 图片消息一进 records 就解密另存到 media 目录（<id>.<ext> + <id>.orig.<ext>）；已有文件就跳过。 */
+  async persistImageMedia(messages, { signal } = {}) {
+    if (process.env.VITEST && !process.env.DOUYIN_CHAT_MEDIA_DIR) return;
+    for (const message of messages || []) {
+      const id = String(message?.id || "");
+      if (message?.type !== "image" || !/^\d{1,25}$/u.test(id) || !message.conversationId) continue;
+      try {
+        const directory = chatMediaDirectory();
+        mkdirSync(directory, { recursive: true, mode: 0o700 });
+        const names = readdirSync(directory);
+        const hasPreview = names.some(name => new RegExp(`^${id}\\.(?:webp|jpg|jpeg|png|gif|avif|heic|heif)$`, "iu").test(name));
+        const hasOriginal = names.some(name => name.startsWith(`${id}.orig.`));
+        if (hasPreview && hasOriginal) continue;
+        const local = message.conversationType !== "group" && this.conversations.get(message.conversationId)?.type !== 2;
+        const preview = await this.chatImage(message.conversationId, id, { local, signal });
+        const previewExt = CHAT_IMAGE_EXT[preview?.type];
+        if (!previewExt) continue;
+        if (!hasPreview) writeChatMediaFile(directory, `${id}.${previewExt}`, preview.data);
+        if (!hasOriginal) {
+          try {
+            const original = await this.chatImage(message.conversationId, id, { original: true, local, signal });
+            const originalExt = CHAT_IMAGE_EXT[original?.type];
+            if (originalExt && !Buffer.from(original.data).equals(Buffer.from(preview.data)))
+              writeChatMediaFile(directory, `${id}.orig.${originalExt}`, original.data);
+          } catch { /* 没有原图就只留预览 */ }
+        }
+      } catch (error) {
+        writeWsDiag({ tag: "media-save-failed", conversationId: message.conversationId, messageId: id,
+          error: String(error?.code || error?.message || error).slice(0, 160) });
+      }
+    }
+  }
   /** 推送帧缺内容/unknown/need_pull 时按消息 id 单条补拉；504 等无 id 推送按会话最新一页对账（同会话 60s 最多一次）。 */
   async repairFromPush(requests, { signal, onPayload } = {}) {
     for (const request of requests || []) {
@@ -153,10 +197,14 @@ export class DirectChatClient {
           const local = conversation ? conversation.type === 1 : true;
           const buffer = await this.mediaMessage(conversationId, request.messageId, { local, signal, lookup: true });
           const normalized = normalizeChatPayload(buffer, { conversationId, conversationType: conversation?.type ?? 1,
+            onImage: (message, raw) => { if (message.id === request.messageId) this.rememberImage(message, raw); },
             endpoint: { kind: "chat_messages", pathname: "/v1/message/get_by_id" } });
           writeWsDiag({ tag: "repair-by-id", conversationId, messageId: request.messageId,
             got: normalized.messages?.length ?? 0, types: (normalized.messages || []).map(message => message.type) });
-          if (normalized.messages?.length) await onPayload(await this.enrichPayload(normalized, { signal }));
+          if (normalized.messages?.length) {
+            await onPayload(await this.enrichPayload(normalized, { signal }));
+            void this.persistImageMedia(normalized.messages, { signal });
+          }
         } catch (error) {
           writeWsDiag({ tag: "repair-by-id-failed", conversationId, messageId: request.messageId,
             error: String(error?.code || error?.message || error).slice(0, 160) });
@@ -177,7 +225,10 @@ export class DirectChatClient {
             endpoint: { kind: "chat_messages", pathname: "/v1/message/get_by_conversation" } });
           writeWsDiag({ tag: "repair-latest", conversationId, got: normalized.messages?.length ?? 0,
             types: (normalized.messages || []).map(message => message.type).slice(0, 8) });
-          if (normalized.messages?.length) await onPayload(await this.enrichPayload(normalized, { signal }));
+          if (normalized.messages?.length) {
+            await onPayload(await this.enrichPayload(normalized, { signal }));
+            void this.persistImageMedia(normalized.messages, { signal });
+          }
         } catch (error) {
           writeWsDiag({ tag: "repair-latest-failed", conversationId,
             error: String(error?.code || error?.message || error).slice(0, 160) });
@@ -606,6 +657,8 @@ export class DirectChatClient {
               if (payload.pullRequests?.length) void this.repairFromPush(payload.pullRequests, { signal, onPayload });
               const { pullRequests, wsDiag, ...clean } = payload;
               void this.enrichPayload(clean, { signal }).then(onPayload).catch(onError);
+              if (clean.messages?.some(message => message.type === "image"))
+                void this.persistImageMedia(clean.messages, { signal });
             } catch (error) { onError(error); } });
             socket.on("error", () => { onConnection("reconnecting"); });
             socket.on("close", () => { signal.removeEventListener("abort", abort); this.socket = null; resolve(); });
