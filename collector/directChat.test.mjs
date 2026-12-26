@@ -10,6 +10,7 @@ import { decodeProto, encodeProto, protoNumber as n, protoMessage as m, protoStr
 import { normalizeChatPayload } from "./chatNormalizer.mjs";
 import { DouyinCollector } from "./douyinCollector.mjs";
 import { createEmptyRecords } from "./normalizer.mjs";
+vi.mock("./chatVideo.mjs", () => ({ downloadChatVideo: vi.fn(async () => Buffer.from("fake-live-mp4")) }));
 
 const cid="0:1:123:456", gid="0:2:group", serverId="7654321098765432199";
 const conversation=()=>({id:cid,shortId:"7654321098765432100",type:1,ticket:"fake-conversation-ticket",kind:"friend",name:"好友"});
@@ -582,6 +583,28 @@ describe("chat image auto save",()=>{
       await chat.persistImageMedia([{id:mid,type:"image",conversationId:cid,conversationType:"friend"}]);
       expect((await readFile(path.join(dir,`${mid}.png`))).equals(previewBytes)).toBe(true);
       expect((await readFile(path.join(dir,`${mid}.orig.jpg`))).equals(originalBytes)).toBe(true);
+    }finally{
+      delete process.env.DOUYIN_CHAT_MEDIA_DIR;
+      await chat.close();await api.close();await rm(dir,{recursive:true,force:true});
+    }
+  });
+  it("saves the live photo video next to the still image",async()=>{
+    const dir=await mkdtemp(path.join(tmpdir(),"dcl-"));
+    process.env.DOUYIN_CHAT_MEDIA_DIR=dir;
+    const mid="7654321098765432102";
+    const live={vid:"v0203dg10000live",tkey:"vid-v0203dg10000live",skey:"a".repeat(64)};
+    const {api}=directApiFixture(url=>{
+      if(url.pathname.includes("batch_play_info")) return {payload:{err_no:0,data:{play_infos:[{encrypted_url:{main_url:"https://v.douyin.com/x.mp4",backup_url:""}}]}}};
+      throw new Error(`unexpected ${url.pathname}`);
+    });
+    const chat=new DirectChatClient(api);
+    chat.livePhotoResources.set(mid,live);
+    try{
+      const ac=new AbortController();
+      await chat.persistLivePhotoVideo({id:mid,conversationId:cid},{signal:ac.signal});
+      expect((await readFile(path.join(dir,`${mid}.live.mp4`))).toString()).toBe("fake-live-mp4");
+      const {downloadChatVideo}=await import("./chatVideo.mjs");
+      expect(downloadChatVideo).toHaveBeenCalledWith({urls:["https://v.douyin.com/x.mp4"],skey:live.skey},ac.signal);
     }finally{
       delete process.env.DOUYIN_CHAT_MEDIA_DIR;
       await chat.close();await api.close();await rm(dir,{recursive:true,force:true});

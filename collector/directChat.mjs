@@ -11,6 +11,7 @@ import { decodeProto, encodeProto, protoNumber as n, protoString as s, protoMess
   protoField, protoText, protoInteger, protoChild, protoChildren } from "./directProto.mjs";
 import { normalizeChatAvatarUrl, normalizeChatPayload, normalizeChatSocketPayload } from "./chatNormalizer.mjs";
 import { chatImageResource, fetchChatImage } from "./chatMedia.mjs";
+import { downloadChatVideo } from "./chatVideo.mjs";
 import { normalizeStreaks } from "./chatViewer.mjs";
 import { ChatSendError, validateChatSend } from "./chatSender.mjs";
 
@@ -85,6 +86,7 @@ export class DirectChatClient {
     this.userProfiles = new Map(); this.profileRequests = new Map(); this.profileCheckedAt = new Map();
     this.groupSenders = new Map();
     this.imageResources = new Map();
+    this.livePhotoResources = new Map();
     this.repairSeen = new Set();
     this.latestPullAt = new Map();
     this.profileSlots = 3;
@@ -162,24 +164,50 @@ export class DirectChatClient {
         const names = readdirSync(directory);
         const hasPreview = names.some(name => new RegExp(`^${id}\\.(?:webp|jpg|jpeg|png|gif|avif|heic|heif)$`, "iu").test(name));
         const hasOriginal = names.some(name => name.startsWith(`${id}.orig.`));
-        if (hasPreview && hasOriginal) continue;
-        const local = message.conversationType !== "group" && this.conversations.get(message.conversationId)?.type !== 2;
-        const preview = await this.chatImage(message.conversationId, id, { local, signal });
-        const previewExt = CHAT_IMAGE_EXT[preview?.type];
-        if (!previewExt) continue;
-        if (!hasPreview) writeChatMediaFile(directory, `${id}.${previewExt}`, preview.data);
-        if (!hasOriginal) {
-          try {
-            const original = await this.chatImage(message.conversationId, id, { original: true, local, signal });
-            const originalExt = CHAT_IMAGE_EXT[original?.type];
-            if (originalExt && !Buffer.from(original.data).equals(Buffer.from(preview.data)))
-              writeChatMediaFile(directory, `${id}.orig.${originalExt}`, original.data);
-          } catch { /* 没有原图就只留预览 */ }
+        if (!hasPreview || !hasOriginal) {
+          const local = message.conversationType !== "group" && this.conversations.get(message.conversationId)?.type !== 2;
+          const preview = await this.chatImage(message.conversationId, id, { local, signal });
+          const previewExt = CHAT_IMAGE_EXT[preview?.type];
+          if (!previewExt) continue;
+          if (!hasPreview) writeChatMediaFile(directory, `${id}.${previewExt}`, preview.data);
+          if (!hasOriginal) {
+            try {
+              const original = await this.chatImage(message.conversationId, id, { original: true, local, signal });
+              const originalExt = CHAT_IMAGE_EXT[original?.type];
+              if (originalExt && !Buffer.from(original.data).equals(Buffer.from(preview.data)))
+                writeChatMediaFile(directory, `${id}.orig.${originalExt}`, original.data);
+            } catch { /* 没有原图就只留预览 */ }
+          }
         }
+        await this.persistLivePhotoVideo(message, { signal });
       } catch (error) {
         writeWsDiag({ tag: "media-save-failed", conversationId: message.conversationId, messageId: id,
           error: String(error?.code || error?.message || error).slice(0, 160) });
       }
+    }
+  }
+  /** 实况照片视频：live_photo_video.tkey 换播放地址、skey 解密，写 <id>.live.mp4（已有跳过）。 */
+  async persistLivePhotoVideo(message, { signal } = {}) {
+    if (process.env.VITEST && !process.env.DOUYIN_CHAT_MEDIA_DIR) return;
+    const id = String(message?.id || "");
+    const live = this.livePhotoResources.get(id);
+    if (!live) return;
+    try {
+      const directory = chatMediaDirectory();
+      mkdirSync(directory, { recursive: true, mode: 0o700 });
+      if (readdirSync(directory).includes(`${id}.live.mp4`)) return;
+      const result = await this.api.request("/aweme/v1/web/maya/story/batch_play_info/v1/", {
+        method: "POST", query: { app_name: "douyin_web" }, signal, contentType: "application/json; charset=UTF-8",
+        body: JSON.stringify({ req_infos: [{ tos_key: live.tkey, type: 2 }], with_caption: true }),
+      });
+      const urls = result?.data?.play_infos?.[0]?.encrypted_url;
+      const list = [urls?.main_url, urls?.backup_url].filter(url => typeof url === "string" && url);
+      if (!list.length) throw new Error("no_play_url");
+      const data = await downloadChatVideo({ urls: list, skey: live.skey }, signal);
+      writeChatMediaFile(directory, `${id}.live.mp4`, data);
+    } catch (error) {
+      writeWsDiag({ tag: "live-save-failed", conversationId: message?.conversationId, messageId: id,
+        error: String(error?.code || error?.message || error).slice(0, 160) });
     }
   }
   /** 推送帧缺内容/unknown/need_pull 时按消息 id 单条补拉；504 等无 id 推送按会话最新一页对账（同会话 60s 最多一次）。 */
@@ -198,6 +226,7 @@ export class DirectChatClient {
           const buffer = await this.mediaMessage(conversationId, request.messageId, { local, signal, lookup: true });
           const normalized = normalizeChatPayload(buffer, { conversationId, conversationType: conversation?.type ?? 1,
             onImage: (message, raw) => { if (message.id === request.messageId) this.rememberImage(message, raw); },
+            onLivePhoto: (message, raw) => { if (message.id === request.messageId) this.rememberLivePhoto(message, raw); },
             endpoint: { kind: "chat_messages", pathname: "/v1/message/get_by_id" } });
           writeWsDiag({ tag: "repair-by-id", conversationId, messageId: request.messageId,
             got: normalized.messages?.length ?? 0, types: (normalized.messages || []).map(message => message.type) });
@@ -407,6 +436,14 @@ export class DirectChatClient {
     if (this.imageResources.size > 2000) this.imageResources.delete(this.imageResources.keys().next().value);
     return resource;
   }
+  /** 实况照片的 live_photo_video 资料（vid/tkey/skey）；只放内存，不写进消息或快照。 */
+  rememberLivePhoto(message, raw) {
+    if (!raw || typeof raw !== "object" || typeof raw.tkey !== "string" || typeof raw.skey !== "string") return null;
+    const live = { vid: typeof raw.vid === "string" ? raw.vid : "", tkey: raw.tkey, skey: raw.skey };
+    this.livePhotoResources.set(message.id, live);
+    if (this.livePhotoResources.size > 2000) this.livePhotoResources.delete(this.livePhotoResources.keys().next().value);
+    return live;
+  }
   async chatImage(conversationId, messageId, { original, originalOnly, signal, local }) {
     const cached = this.imageResources.get(messageId);
     if (cached?.conversationId === conversationId) {
@@ -418,6 +455,9 @@ export class DirectChatClient {
     normalizeChatPayload(buffer, { endpoint: { kind: "chat_messages", pathname: "/v1/message/get_by_id" },
       onImage: (message, raw) => {
         if (message.id === messageId && message.conversationId === conversationId) resource = this.rememberImage(message, raw);
+      },
+      onLivePhoto: (message, raw) => {
+        if (message.id === messageId && message.conversationId === conversationId) this.rememberLivePhoto(message, raw);
       } });
     if (!resource) throw new ChatSendError("image_not_found", "图片已失效或暂时不可用。", 404);
     return fetchChatImage(resource, { original, originalOnly, signal });

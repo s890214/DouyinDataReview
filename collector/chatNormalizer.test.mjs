@@ -741,6 +741,22 @@ describe("Douyin message type codes", () => {
   });
 });
 
+describe("live photo resources", () => {
+  it("hands live_photo_video to the onLivePhoto hook without storing its keys on the message", () => {
+    const live = { vid: "v0203dg10000live", tkey: "vid-v0203dg10000live", skey: "a".repeat(64) };
+    const seen = [];
+    const { messages } = normalizeChatPayload({ msgs: [{
+      server_id: "7300000000000000888", sender_uid: "9", type_code: 27, created_at: 1_700_000_000_000,
+      content_json: { aweType: 2704, resource_url: { large_url_list: ["https://p26-sign.douyinpic.com/x.image?1"] },
+        live_photo_video: live },
+    }] }, { conversationId: "0:1:1:9", conversationType: 1, onLivePhoto: (message, raw) => seen.push([message.id, raw]) });
+    expect(seen).toHaveLength(1);
+    expect(seen[0][0]).toBe("7300000000000000888");
+    expect(seen[0][1]).toMatchObject({ tkey: live.tkey, skey: live.skey });
+    expect(JSON.stringify(messages)).not.toMatch(/vid-v0203|aaaaaaaa/u);
+  });
+});
+
 describe("Douyin's own notices", () => {
   it("keeps a templated notice in a new chat as a system line, not a message you sent", () => {
     const { messages } = normalizeChatPayload({ msgs: [{

@@ -903,6 +903,9 @@ function parseMessageObject(value, fallbackConversationId = null, context = {}) 
   if (type === "image" && contentObject?.resource_url) {
     // 仅看一次的消息已在上面返回。图片密钥交给发起读取的客户端，不挂到消息上。
     context.onImage?.(message, contentObject.resource_url);
+    // 实况照片（aweType 2704）：静帧在 resource_url，会动的那段是 live_photo_video（vid/tkey/skey）。
+    if (contentObject.live_photo_video && typeof contentObject.live_photo_video === "object")
+      context.onLivePhoto?.(message, contentObject.live_photo_video);
   }
   if (type === "sticker" && message.mediaUrl === null) {
     message.mediaUrl = mediaUrl;
